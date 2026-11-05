@@ -9,53 +9,6 @@ import (
 )
 
 // ============================================================================
-// FontBridge.breakCJK — previously 0% coverage
-// ============================================================================
-
-func TestFontBridge_BreakCJK_ShortText(t *testing.T) {
-	fb := newTestBridge()
-	font := layout.FontRef{Family: "Helvetica"}
-
-	// Short CJK text that fits on one line.
-	lines := fb.breakCJK(font, "你好", 12, 1000)
-	if len(lines) != 1 {
-		t.Errorf("short CJK text in wide area should produce 1 line, got %d: %v", len(lines), lines)
-	}
-	if lines[0] != "你好" {
-		t.Errorf("line = %q, want %q", lines[0], "你好")
-	}
-}
-
-func TestFontBridge_BreakCJK_ForcesBreak(t *testing.T) {
-	fb := newTestBridge()
-	font := layout.FontRef{Family: "Helvetica"}
-
-	// Very narrow width forces break at individual CJK characters.
-	text := "你好世界"
-	lines := fb.breakCJK(font, text, 12, 1) // 1 point: impossible to fit even one char
-	// Should produce at least 1 line (each char on its own).
-	if len(lines) == 0 {
-		t.Fatal("breakCJK should return at least one line")
-	}
-	// All characters must be preserved across lines.
-	joined := strings.Join(lines, "")
-	if joined != text {
-		t.Errorf("breakCJK lost characters: got %q, want %q", joined, text)
-	}
-}
-
-func TestFontBridge_BreakCJK_EmptyString(t *testing.T) {
-	fb := newTestBridge()
-	font := layout.FontRef{Family: "Helvetica"}
-
-	lines := fb.breakCJK(font, "", 12, 100)
-	// Empty string produces zero lines (no current to flush).
-	if len(lines) != 0 {
-		t.Errorf("breakCJK on empty string should return [], got %v", lines)
-	}
-}
-
-// ============================================================================
 // FontBridge.LineBreak with CJK text — exercises CJK code path in LineBreak
 // ============================================================================
 
@@ -115,71 +68,12 @@ func TestFontBridge_LineBreak_LongWordThatFits(t *testing.T) {
 }
 
 // ============================================================================
-// FontBridge.resolveStandard14 — remaining branches: Symbol and ZapfDingbats
-// ============================================================================
-
-func TestFontBridge_ResolveStandard14_Symbol(t *testing.T) {
-	fb := newTestBridge()
-	font := layout.FontRef{Family: "symbol"}
-	name := string(fb.resolveStandard14(font))
-	if name != string(creator.Symbol) {
-		t.Errorf("symbol -> %q, want %q", name, creator.Symbol)
-	}
-}
-
-func TestFontBridge_ResolveStandard14_ZapfDingbats(t *testing.T) {
-	fb := newTestBridge()
-	font := layout.FontRef{Family: "zapfdingbats"}
-	name := string(fb.resolveStandard14(font))
-	if name != string(creator.ZapfDingbats) {
-		t.Errorf("zapfdingbats -> %q, want %q", name, creator.ZapfDingbats)
-	}
-}
-
-func TestFontBridge_ResolveStandard14_TimesVariants(t *testing.T) {
-	fb := newTestBridge()
-	tests := []struct {
-		font layout.FontRef
-		want creator.FontName
-	}{
-		{layout.FontRef{Family: "times", Weight: layout.WeightBold, Style: layout.StyleItalic}, creator.TimesBoldItalic},
-		{layout.FontRef{Family: "times new roman", Weight: layout.WeightBold}, creator.TimesBold},
-		{layout.FontRef{Family: "times new roman", Style: layout.StyleItalic}, creator.TimesItalic},
-		{layout.FontRef{Family: "times new roman"}, creator.TimesRoman},
-	}
-	for _, tc := range tests {
-		got := fb.resolveStandard14(tc.font)
-		if got != tc.want {
-			t.Errorf("resolveStandard14(%v) = %q, want %q", tc.font, got, tc.want)
-		}
-	}
-}
-
-func TestFontBridge_ResolveStandard14_CourierVariants(t *testing.T) {
-	fb := newTestBridge()
-	tests := []struct {
-		font layout.FontRef
-		want creator.FontName
-	}{
-		{layout.FontRef{Family: "courier", Weight: layout.WeightBold, Style: layout.StyleItalic}, creator.CourierBoldOblique},
-		{layout.FontRef{Family: "courier", Weight: layout.WeightBold}, creator.CourierBold},
-		{layout.FontRef{Family: "courier", Style: layout.StyleItalic}, creator.CourierOblique},
-	}
-	for _, tc := range tests {
-		got := fb.resolveStandard14(tc.font)
-		if got != tc.want {
-			t.Errorf("resolveStandard14(%v) = %q, want %q", tc.font, got, tc.want)
-		}
-	}
-}
-
-// ============================================================================
 // PDFRenderer — drawJustifiedText path (via WordSpacing > 0 in DrawText)
 // ============================================================================
 
 func TestRenderDocument_JustifiedText(t *testing.T) {
 	cr := creator.New()
-	r := NewPDFRenderer(cr, nil)
+	r := NewPDFRenderer(cr, nil, nil)
 
 	font := layout.FontRef{Family: "Helvetica"}
 	color := layout.Black
@@ -208,7 +102,7 @@ func TestRenderDocument_JustifiedText(t *testing.T) {
 
 func TestRenderDocument_JustifiedText_SingleWord(t *testing.T) {
 	cr := creator.New()
-	r := NewPDFRenderer(cr, nil)
+	r := NewPDFRenderer(cr, nil, nil)
 
 	font := layout.FontRef{Family: "Helvetica"}
 	color := layout.Black
@@ -241,7 +135,7 @@ func TestRenderDocument_JustifiedText_SingleWord(t *testing.T) {
 
 func TestRenderDocument_EmptyTextEarlyReturn(t *testing.T) {
 	cr := creator.New()
-	r := NewPDFRenderer(cr, nil)
+	r := NewPDFRenderer(cr, nil, nil)
 
 	font := layout.FontRef{Family: "Helvetica"}
 	color := layout.Black
@@ -272,7 +166,7 @@ func TestRenderDocument_EmptyTextEarlyReturn(t *testing.T) {
 
 func TestRenderDocument_DrawRect_NilFillAndStroke(t *testing.T) {
 	cr := creator.New()
-	r := NewPDFRenderer(cr, nil)
+	r := NewPDFRenderer(cr, nil, nil)
 
 	pages := []layout.PageLayout{
 		{
@@ -296,7 +190,7 @@ func TestRenderDocument_DrawRect_NilFillAndStroke(t *testing.T) {
 
 func TestRenderDocument_DrawLine_DefaultWidth(t *testing.T) {
 	cr := creator.New()
-	r := NewPDFRenderer(cr, nil)
+	r := NewPDFRenderer(cr, nil, nil)
 	color := layout.Black
 
 	pages := []layout.PageLayout{

@@ -14,6 +14,10 @@ const PageNumberPlaceholder = "\x00PAGE\x00"
 // count should appear.
 const TotalPagesPlaceholder = "\x00TOTAL\x00"
 
+// pageNumberTag marks the blocks of PageNumber elements; ResolvePageNumbers
+// rewrites them once the page count is known.
+const pageNumberTag = "__pagenumber__"
+
 // PageDef describes a page template: its physical size, margins, and the
 // content elements to be rendered on each page of the document.
 type PageDef struct {
@@ -127,7 +131,7 @@ func buildPageBlocks(remaining []Element, contentWidth, bodyHeight float64) (pag
 		elem := remaining[0]
 		availH := bodyHeight - cursorY
 
-		plan := elem.PlanLayout(Area{Width: contentWidth, Height: availH})
+		plan := elem.PlanLayout(Area{Width: contentWidth, Height: availH, AtTop: cursorY == 0})
 
 		switch plan.Status {
 		case Full:
@@ -176,7 +180,7 @@ func handleNothingStatus(
 ) (outBlocks []Block, nextRemaining []Element, outRemaining []Element) {
 	if cursorY == 0 {
 		// Nothing at page top — force with unlimited height.
-		forcedPlan := elem.PlanLayout(Area{Width: contentWidth, Height: 1e9})
+		forcedPlan := elem.PlanLayout(Area{Width: contentWidth, Height: 1e9, AtTop: true})
 		placed := cloneBlocks(forcedPlan.Blocks)
 		offsetBlocks(placed, 0, cursorY)
 		pageBlocks = append(pageBlocks, placed...)
@@ -274,11 +278,16 @@ func ResolvePageNumbers(pages []PageLayout) {
 	}
 }
 
-// resolveBlockPageNumbers recursively finds page-number blocks and updates
-// the shared textPtr that their Draw closures read from.
+// resolveBlockPageNumbers recursively finds page-number blocks and rebuilds
+// their Draw closures with the resolved text.
+//
+// Children slices may be shared between pages: page header and footer blocks
+// are laid out once per PageDef and copied shallowly to every page. A
+// Children slice is therefore copied before anything inside it changes, or
+// the first page would resolve the shared blocks for all pages.
 func resolveBlockPageNumbers(blocks []Block, pageNum, totalPages int) {
 	for i := range blocks {
-		if blocks[i].Tag == "__pagenumber__" && blocks[i].AltText != "" {
+		if blocks[i].Tag == pageNumberTag && blocks[i].AltText != "" {
 			resolved := blocks[i].AltText
 			resolved = strings.ReplaceAll(resolved, PageNumberPlaceholder, fmt.Sprintf("%d", pageNum))
 			resolved = strings.ReplaceAll(resolved, TotalPagesPlaceholder, fmt.Sprintf("%d", totalPages))
@@ -299,10 +308,22 @@ func resolveBlockPageNumbers(blocks []Block, pageNum, totalPages int) {
 				}
 			}
 		}
-		if len(blocks[i].Children) > 0 {
+		if containsPageNumber(blocks[i].Children) {
+			blocks[i].Children = cloneBlocks(blocks[i].Children)
 			resolveBlockPageNumbers(blocks[i].Children, pageNum, totalPages)
 		}
 	}
+}
+
+// containsPageNumber reports whether blocks or their descendants include a
+// page-number block.
+func containsPageNumber(blocks []Block) bool {
+	for i := range blocks {
+		if blocks[i].Tag == pageNumberTag || containsPageNumber(blocks[i].Children) {
+			return true
+		}
+	}
+	return false
 }
 
 // PageNumber is a special Element that renders the current page number.
@@ -363,7 +384,7 @@ func (pn *PageNumber) PlanLayout(area Area) Plan {
 		Y:        0,
 		Width:    lineWidth,
 		Height:   lineSpacing,
-		Tag:      "__pagenumber__",
+		Tag:      pageNumberTag,
 		AltText:  pn.Format,
 		drawData: dd,
 		Draw: func(r Renderer) {

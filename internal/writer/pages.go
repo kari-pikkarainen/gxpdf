@@ -3,15 +3,17 @@ package writer
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 
 	"github.com/coregx/gxpdf/internal/document"
 	"github.com/coregx/gxpdf/logging"
 )
 
-// hasTextBlockOps checks if any graphics operations contain TextBlock (type 22).
-func hasTextBlockOps(graphicsOps []GraphicsOp) bool {
+// hasTextGraphicsOps checks if any graphics operations draw text: TextBlock
+// (type 22) or Watermark (type 4). Their fonts need font objects.
+func hasTextGraphicsOps(graphicsOps []GraphicsOp) bool {
 	for _, gop := range graphicsOps {
-		if gop.Type == 22 { // TextBlock
+		if gop.Type == 22 || gop.Type == 4 { // TextBlock, Watermark
 			return true
 		}
 	}
@@ -334,7 +336,7 @@ func (w *PdfWriter) createPageWithAllContent(
 	// Generate content stream with graphics and text
 	if len(textOps) > 0 || len(graphicsOps) > 0 {
 		fontObjs = make([]*IndirectObject, 0)
-		hasTextContent := len(textOps) > 0 || hasTextBlockOps(graphicsOps)
+		hasTextContent := len(textOps) > 0 || hasTextGraphicsOps(graphicsOps)
 
 		// STEP 1: Collect fonts and BUILD SUBSETS FIRST.
 		// This is critical: content stream encoding needs GlyphMapping from built subsets.
@@ -537,6 +539,17 @@ func (w *PdfWriter) createAndAssignImageXObjects(graphicsOps []GraphicsOp, resou
 
 	// Create XObject for each image
 	for i, img := range images {
+		// The resource names (Im1, Im2, ...) were created during content
+		// stream generation, one per image operation, in this order.
+		imageResName := fmt.Sprintf("Im%d", i+1)
+
+		// An image drawn before (on this or an earlier page) reuses its XObject.
+		objNum, key, ok := w.writtenImage(img)
+		if ok {
+			w.setImageResourceObjNum(resources, imageResName, objNum)
+			continue
+		}
+
 		// Allocate object number for the image XObject
 		imageObjNum := w.allocateObjNum()
 
@@ -551,11 +564,9 @@ func (w *PdfWriter) createAndAssignImageXObjects(graphicsOps []GraphicsOp, resou
 		// Create the image XObject
 		imageObj := w.createImageXObject(imageObjNum, img, smaskObjNum)
 		objects = append(objects, imageObj)
+		w.rememberImage(img, key, imageObjNum)
 
-		// Set the object number in the resource dictionary
-		// The resource names (Im1, Im2, ...) were created during content stream generation
-		// We need to update them with the actual object numbers
-		imageResName := fmt.Sprintf("Im%d", i+1)
+		// Set the object number in the resource dictionary.
 		w.setImageResourceObjNum(resources, imageResName, imageObjNum)
 	}
 
@@ -600,6 +611,16 @@ func (w *PdfWriter) createImageXObject(objNum int, img *ImageData, smaskObjNum i
 	buf.WriteString(fmt.Sprintf(" /Width %d /Height %d", img.Width, img.Height))
 	buf.WriteString(fmt.Sprintf(" /ColorSpace /%s", img.ColorSpace))
 	buf.WriteString(fmt.Sprintf(" /BitsPerComponent %d", img.BitsPerComponent))
+	if len(img.Decode) > 0 {
+		buf.WriteString(" /Decode [")
+		for i, v := range img.Decode {
+			if i > 0 {
+				buf.WriteByte(' ')
+			}
+			buf.WriteString(strconv.FormatFloat(v, 'f', -1, 64))
+		}
+		buf.WriteByte(']')
+	}
 
 	// Add filter based on format
 	if img.Format == "jpeg" {

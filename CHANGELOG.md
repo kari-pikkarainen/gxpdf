@@ -7,6 +7,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Text inside Form XObjects ignored nested transformation matrices** (#89). Text that Quartz and similar generators draw in a Form, one glyph at a time with a unit-sized font and a `cm` that sets its size and position, now combines the page `cm`, the Form `/Matrix` and nested glyph transforms, so extracted positions and sizes match what viewers draw. Form graphics state no longer leaks into the page, embedded font widths are used when character codes map directly to CIDs, and composite-font `/W` ranges are stored as ranges, so a PDF declaring a huge range no longer allocates a width per CID.
+- **`TJ` adjustments ignored horizontal scaling** (#89). Numeric `TJ` adjustments now scale with the active `Tz` value, in page and Form text alike.
+
+## [0.9.7] - 2026-10-17
+
+### Fixed
+- **Non-ASCII text in Standard 14 fonts came out garbled**: text was written to the content stream as UTF-8 bytes, so "06:00 – 18:00" showed as "06:00 â€“ 18:00" in viewers and in extracted text. Text is now written in WinAnsiEncoding, which the font dictionaries already declare: Latin-1 letters (é ü ß Ø), € – — „ “ ” … • ™ Š Ž Œ and the rest of the encoding. Characters outside it (Cyrillic, Greek, CJK, Ł) are drawn and measured as `?`; they need an embedded TrueType font.
+- **Watermark text had no font**: the font resource of a `TextWatermark` pointed to object 0, so viewers drew it in a substitute font, without the font's encoding.
+- **Builder images were never embedded** (#101). `Container.Image` drew a grey rectangle in place of the image, sized it with a guessed 2:1 aspect ratio, and `Build()` returned no error. The image is now embedded (JPEG as it is, PNG with its transparency mask) in headers, footers, rows, columns and table cells. `FitWidth` and `FitHeight` keep the image's aspect ratio; with both, the image fits inside that box. Without options an image takes its pixel size (1 pixel = 1 point), never wider than the available width; an image taller than a page is scaled down to the page. Bytes that are not a JPEG or PNG make `Build()` return an error.
+- **An image drawn several times was stored several times**: every placement wrote its own copy of the image data, so a logo in the header of a 50-page document was embedded 50 times. Each distinct image is now written once and shared by all placements (creator `Page.DrawImage` and builder).
+- **Grayscale and CMYK JPEGs were declared RGB, and some PNGs lost their transparency** (creator and builder). A JPEG's color space now follows its component count: grayscale JPEGs are `DeviceGray` (viewers showed garbage or an error for the one-component stream), CMYK JPEGs are `DeviceCMYK`, with the inverted samples of Adobe/Photoshop CMYK files mapped back by a `/Decode` array. Paletted PNGs with a transparent color (typical logos) and 16-bit PNGs with alpha now keep their transparency, and semi-transparent pixels keep their color — it was premultiplied by alpha and came out darker. 16-bit grayscale PNGs are written as `DeviceGray`. A JPEG with an unsupported number of components, or whose header declares a zero width or height, is an error.
+- **CJK line breaking in builder text**: a word containing CJK characters always started a new line, even when it fit on the current one. CJK text now continues the line and wraps between characters, without starting a line with closing punctuation (、。」）！？) or ending one with opening punctuation (「（). Rich text wraps CJK text too (it used to run past the line), CJK cells no longer make `Auto` table columns as wide as their whole text, and text continued on the next page no longer gains a space at each CJK line break.
+
+### Security
+- **Out-of-memory crash on a PDF with a huge `/Length`** (#92, by @chiliec). A stream's `/Length` sized the read buffer directly, so a few-hundred-byte PDF declaring `/Length 9000000000` made opening it or reading a page try to allocate ~9 GB and crash the process. Content streams and both XRef stream paths now read only the bytes actually present and report the length mismatch as an error.
+
+## [0.9.6] - 2026-10-16
+
+### Fixed
+- **Row-spanning table cells** (#100). A `RowSpan` cell was laid out in its first row only: border and background stopped there, text was clipped, vertical alignment centered in the first row, and the rows did not grow to fit it. It now covers all spanned rows; rows that must grow do so in proportion to their height.
+- **Row spans across page breaks** (#100). Cells after a break inside a span shifted left into the spanned column, and the spanning cell was lost. The cell now continues in its columns on the next page with its remaining content.
+- **Table columns changed between pages**: a table continued on the next page re-resolved `Auto` column widths and, without `Columns`, the column count from the remaining rows (an `Auto` column went from 114pt to 6pt). The column grid is now kept for the whole table.
+- **Content running off the page**: a table whose first row did not fit at the top of a page was drawn whole on one page below its bottom edge; a box whose first line did not fit near the bottom of a page was drawn below the page instead of moving to the next one.
+- **Pagination never ended** for a table whose header was taller than the page.
+- **Fonts that failed to load were ignored** (#102). `builder.WithFont` and `WithFontFile` dropped every error, so `Build()` succeeded and the text came out in Helvetica. `Build()` now returns an error per font, naming the family and the cause (`font "Missing": load TTF: open …`). Empty font data is an error too. `WithFont` loads from memory instead of a temporary file.
+- **Text was measured and drawn with different fonts** for some family names: layout matched "times…"/"courier…" by prefix and ignoring case, the renderer matched exact names, so e.g. "courier" was measured as Courier and drawn in Helvetica. Both now resolve families through one resolver. Underline and strikethrough also used Standard 14 widths for registered fonts.
+- **`PageNumber` in a page header or footer showed 1 on every page** ("Page 1 of 6" on all six pages). Header and footer blocks are shared by all pages, and the first page resolved them for every page.
+- **An image in a row-spanning cell could be dropped by rounding**: grown rows can sum to a few ulps less than the image needs. Text allowed 0.01pt; images, spacers, `EnsureSpace` and table row fitting compared exactly. All fit decisions now use one tolerance.
+
+### Added
+- `builder.CellAllowBreak()` / `layout.TableCell.AllowBreak` — allow a page break inside a row span (dense tables).
+- `builder.CellRepeatOnBreak()` / `layout.TableCell.RepeatOnBreak` — repeat a spanning cell's content on every page its span continues on, like a group header.
+- `layout.Area.AtTop`, `layout.Fits`, `layout.FitTolerance` for `Element` implementations.
+- `creator.LoadFontFromBytes` — load a TrueType/OpenType font from memory.
+- `builder.WithFontFallback(family)` — draw text in an unknown family with this family instead of failing `Build()`.
+- `examples/table-rowspan` — duty roster with row spans across pages.
+
+### Changed
+- **Rows linked by a row span stay on one page**: a group that does not fit in the rest of a page moves to the next page whole; a group taller than a page is broken.
+- Custom layout drivers (not the built-in `Paginator`) must set `Area.AtTop` at the top of each page: elements return `Nothing` instead of forcing themselves when it is false.
+- **An unknown font family is an error** (#102): text in a family that is neither registered nor a Standard 14 family used to be drawn in Helvetica silently; `Build()` now returns an error naming the family (with a hint when only the letter case differs from a registered name). Standard 14 families need no registration and match in any case, with the aliases Arial, Times New Roman and Courier New. To keep the old behavior, use `WithFontFallback("Helvetica")`.
+- `gxpdf.Version` reports the module version recorded by the Go toolchain instead of a stale constant (`"0.1.0-alpha"`): the release tag when used as a dependency, a pseudo-version for builds from a checkout, `(devel)` for `go run`/`go test`. It is now a variable of type `string`.
+- `gxpdf version` falls back to the toolchain's version, commit and modified state when release ldflags are absent (`go install`, local builds); release and `go install` builds print the same `vX.Y.Z`.
+- **Minimum Go version is 1.26** (was 1.25, which is no longer supported by the Go team): required by the current `golang.org/x/crypto`, `x/net` and `x/text`. CI tests the two supported releases (`oldstable`, `stable`).
+- deps: golang.org/x/crypto v0.53.0 → v0.58.0, golang.org/x/net v0.56.0 → v0.61.0, golang.org/x/text v0.38.0 → v0.43.0 (fix 10 advisories govulncheck reported in these modules; none was reachable from GxPDF), mscfb v1.0.7 → v1.0.9, pflag v1.0.9 → v1.0.10, efp v0.0.1 → v0.0.2.
+
+---
+
+## [0.9.5] - 2026-10-16
+
+### Security
+- **Crafted PDFs can no longer crash or hang the reader** (#103). Fixed unrecoverable crashes (`fatal error: stack overflow`, out of memory) and unbounded loops caused by: a cyclic page tree, a cyclic form field hierarchy, self-invoking or exponentially nested Form XObjects, and an inflated page tree `/Count`.
+- **Malformed embedded TrueType fonts no longer panic** — table offset/length overflow in the TTF parser (#93, @chiliec).
+
+### Fixed
+- **`GetFormFields` crashed on ordinary radio-button groups** when called twice: reference resolution mutated cached objects (#103).
+- **`PageCount` reports the pages actually present** instead of the page tree's `/Count` (#103).
+
+### Added
+- `ErrResourceLimitExceeded` — returned when a page exceeds a processing limit (100,000 Form XObject invocations).
+
+### Changed
+- Pages are indexed once; parsed Form XObject content is cached per page (2,000 invocations of one Form: 115–184 ms → 15–18 ms).
+- deps: testify v1.11.1 → v1.12.1, excelize v2.10.0 → v2.11.0.
+
 ---
 
 ## [0.9.4] - 2026-08-02

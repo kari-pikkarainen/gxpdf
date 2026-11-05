@@ -1,5 +1,7 @@
 package layout
 
+import "sort"
+
 // Table is a layout element that renders a structured grid of cells with
 // optional repeating header and footer rows and page-split support.
 //
@@ -25,6 +27,36 @@ type Table struct {
 	// Fonts is the font resolver used by cell content measurement.
 	// If nil, the MockFontResolver approximation is used.
 	Fonts FontResolver
+
+	// cont is set on the overflow table that continues a split table on the
+	// next page; it is nil for tables built by callers.
+	cont *tableContinuation
+}
+
+// tableContinuation is the state a split table hands to its continuation.
+type tableContinuation struct {
+	// width is the area width colWidths were resolved for.
+	width float64
+	// colWidths keeps the column grid of the whole table: a continuation
+	// must not re-resolve Auto columns or the column count from the rows it
+	// has left, or its columns would differ from the previous page.
+	colWidths []float64
+	// carry holds the remainders of row-spanning cells cut by the page
+	// break; they occupy their columns from the first body row on.
+	carry []carriedCell
+}
+
+// carriedCell is the continuation of a row-spanning cell on the next page.
+type carriedCell struct {
+	cell    TableCell // remaining content and span; style of the original
+	col     int
+	colSpan int
+	// src is the cell as the caller defined it: its full content and
+	// alignment, which RepeatOnBreak shows again.
+	src TableCell
+	// remainder reports that cell.Content is the rest of src's content
+	// rather than all of it.
+	remainder bool
 }
 
 // ColumnDef describes how a single column's width is determined.
@@ -54,6 +86,19 @@ type TableCell struct {
 	RowSpan int
 	// Style provides cell-level styling: padding, border, background, vertical align.
 	Style Style
+	// AllowBreak lets a page break fall between the rows this cell spans.
+	// By default the rows linked by row spans stay on one page: a group that
+	// does not fit in the rest of the page moves to the next page whole, and
+	// only a group taller than an empty page is broken. A break inside a group
+	// is allowed where every cell spanning across it sets AllowBreak.
+	// It has no effect on cells with RowSpan <= 1.
+	AllowBreak bool
+	// RepeatOnBreak shows the cell's content again at the top of every page
+	// its row span continues on, like a repeated group header. It applies
+	// only when the content was shown completely before the break; content
+	// that is still continuing is continued, never repeated.
+	// It has no effect on cells with RowSpan <= 1.
+	RepeatOnBreak bool
 }
 
 // effectiveColSpan returns ColSpan clamped to at least 1.
@@ -76,28 +121,26 @@ func (c *TableCell) effectiveRowSpan() int {
 // grid, measures row heights, places header and footer rows on every page,
 // and splits body rows across pages when needed.
 func (t *Table) PlanLayout(area Area) Plan {
-	numCols := t.numCols()
-	if numCols == 0 {
+	colWidths := t.columnWidths(area.Width)
+	if len(colWidths) == 0 {
 		return Plan{Status: Full}
 	}
 
-	colWidths := t.resolveColumnWidths(numCols, area.Width)
+	// Resolve each section into a grid with final row heights.
+	header := buildSectionGrid(t.Header, colWidths, nil)
+	body := buildSectionGrid(t.Body, colWidths, t.carry())
+	footer := buildSectionGrid(t.Footer, colWidths, nil)
 
-	// Measure all sections.
-	headerRows := t.measureRows(t.Header, colWidths)
-	bodyRows := t.measureRows(t.Body, colWidths)
-	footerRows := t.measureRows(t.Footer, colWidths)
-
-	headerHeight := sumHeights(headerRows)
-	footerHeight := sumHeights(footerRows)
+	headerHeight := header.height(0, header.numRows())
+	footerHeight := footer.height(0, footer.numRows())
 
 	// Check whether all content fits on one page.
-	bodyHeight := sumHeights(bodyRows)
+	bodyHeight := body.height(0, body.numRows())
 	totalHeight := headerHeight + bodyHeight + footerHeight
 
-	if totalHeight <= area.Height || area.Height >= 1e8 {
+	if Fits(totalHeight, area.Height) {
 		// Everything fits — produce a single plan.
-		blocks := t.buildAllBlocks(headerRows, bodyRows, footerRows, colWidths, area.Width)
+		blocks, _ := buildAllBlocks(header, body, body.numRows(), footer, colWidths, area.Width)
 		return Plan{
 			Status:   Full,
 			Consumed: totalHeight,
@@ -105,60 +148,32 @@ func (t *Table) PlanLayout(area Area) Plan {
 		}
 	}
 
-	// Determine how many body rows fit on this page.
-	available := area.Height - headerHeight - footerHeight
-	if available <= 0 {
-		// Not even a header+footer fits; force-place header only.
-		if headerHeight == 0 {
-			return Plan{Status: Nothing}
-		}
-		blocks := t.buildAllBlocks(headerRows, nil, footerRows, colWidths, area.Width)
-		overflow := t.overflowTable(0)
-		return Plan{
-			Status:   Partial,
-			Consumed: headerHeight + footerHeight,
-			Blocks:   blocks,
-			Overflow: overflow,
-		}
-	}
-
-	// Walk body rows until we exceed available space.
-	splitAt := 0
-	usedHeight := 0.0
-	for i := range bodyRows {
-		if usedHeight+bodyRows[i].height > available {
-			// This row doesn't fit; split before it.
-			break
-		}
-		usedHeight += bodyRows[i].height
-		splitAt = i + 1
-	}
+	// Not everything fits. Find the last break opportunity among the body rows
+	// that fit: a break must not cut a row-span group (ADR-007 §5).
+	fitRows := body.rowsFitting(area.Height - headerHeight - footerHeight)
+	splitAt := body.lastBreakAtOrBefore(fitRows)
 
 	if splitAt == 0 {
-		// Nothing from the body fits on this page.
-		if len(bodyRows) == 0 {
-			// No body rows — full fit with header/footer only.
-			blocks := t.buildAllBlocks(headerRows, nil, footerRows, colWidths, area.Width)
-			return Plan{
-				Status:   Full,
-				Consumed: headerHeight + footerHeight,
-				Blocks:   blocks,
-			}
+		if !area.AtTop {
+			// A fresh page offers more room; move the whole table there.
+			return Plan{Status: Nothing}
 		}
-		// No body row fits on this page.
-		return Plan{Status: Nothing}
+		// At the top of a page waiting cannot help. Break inside the first
+		// span group (the keep-together rule is relaxed, as CSS relaxes
+		// break-inside: avoid), and if not even one row fits, place one row
+		// anyway so that every page makes progress (ADR-007 I4).
+		splitAt = min(max(fitRows, 1), body.numRows())
 	}
 
-	// Build plan for what fits.
-	fittingBodyRows := bodyRows[:splitAt]
-	consumed := headerHeight + sumHeights(fittingBodyRows) + footerHeight
-	blocks := t.buildAllBlocks(headerRows, fittingBodyRows, footerRows, colWidths, area.Width)
+	consumed := headerHeight + body.height(0, splitAt) + footerHeight
+	blocks, carry := buildAllBlocks(header, body, splitAt, footer, colWidths, area.Width)
 
-	overflow := t.overflowTable(splitAt)
 	status := Partial
-	if splitAt >= len(bodyRows) {
+	var overflow Element
+	if splitAt >= body.numRows() {
 		status = Full
-		overflow = nil
+	} else {
+		overflow = t.overflowTable(splitAt, carry, colWidths, area.Width)
 	}
 
 	return Plan{
@@ -201,23 +216,6 @@ func (t *Table) MaxWidth() float64 {
 		total += w
 	}
 	return total
-}
-
-// --- Internal types ---
-
-// measuredRow is a TableRow with computed height and resolved cell widths.
-type measuredRow struct {
-	row      TableRow
-	height   float64
-	cellRecs []cellRecord
-}
-
-// cellRecord stores the resolved geometry of a single cell for rendering.
-type cellRecord struct {
-	cell      TableCell
-	colIndex  int     // starting column (for X offset)
-	cellWidth float64 // total width across spanned columns
-	rowSpan   int     // effective row span
 }
 
 // --- numCols ---
@@ -454,76 +452,277 @@ func cellIntrinsicWidths(cell *TableCell) (minW, maxW float64) {
 	return minW, maxW
 }
 
-// --- Row measurement ---
+// --- Section grid ---
 
-// measureRows converts a slice of TableRows into measuredRows with heights
-// pre-computed. It uses the colOccupied array to handle rowspan tracking.
-func (t *Table) measureRows(rows []TableRow, colWidths []float64) []measuredRow {
-	nCols := len(colWidths)
-	colOccupied := make([]int, nCols)
-	result := make([]measuredRow, 0, len(rows))
-
-	for ri := range rows {
-		mr := buildMeasuredRow(&rows[ri], colWidths, nCols, colOccupied)
-		mr.height = computeRowHeight(mr.cellRecs)
-		result = append(result, mr)
-	}
-
-	return result
+// sectionGrid is one table section (header, body or footer) resolved into a
+// grid: every cell at its origin row and column with clamped spans, and the
+// final row heights. Building the whole grid before measuring is what lets a
+// row-spanning cell take part in the heights of all rows it covers
+// (ADR-007 §1–§2).
+type sectionGrid struct {
+	rows    []TableRow
+	heights []float64
+	// cells holds every originating cell, ordered by origin row, then column.
+	cells []gridCell
+	// covered[r][c] reports that column c of row r belongs to a cell that
+	// originates in an earlier row. covered[r] is nil when no column of row r
+	// is covered, which is the case for every row of a table without row spans.
+	covered [][]bool
 }
 
-// buildMeasuredRow constructs a measuredRow for a single TableRow, advancing
-// the colOccupied tracker to account for rowspan cells from previous rows.
-func buildMeasuredRow(row *TableRow, colWidths []float64, nCols int, colOccupied []int) measuredRow {
-	mr := measuredRow{row: *row}
-	cellIdx := 0
+// gridCell is a cell placed in a sectionGrid.
+type gridCell struct {
+	cell    TableCell
+	row     int     // origin row
+	col     int     // first column
+	colSpan int     // clamped to the table width and to columns already occupied
+	rowSpan int     // clamped to the end of the section
+	width   float64 // total width of the spanned columns
+	// carried marks the continuation of a cell that originates on a previous
+	// page; the background of the row it starts in here does not apply to it.
+	carried bool
+	// src is the cell as the caller defined it (full content, alignment).
+	src *TableCell
+	// remainder reports that cell.Content is the rest of src's content.
+	remainder bool
+}
+
+// buildSectionGrid places the cells of rows into a grid and computes the row
+// heights. Carried cells (continuations of row spans cut by a page break)
+// are placed first, at their own columns of the first row. Cells then fill
+// the free columns of their row from left to right; a column stays occupied
+// for the rows a cell spans. RowSpan is clamped to the end of the section
+// (the HTML row-group rule) and ColSpan to the table width and to the next
+// occupied column, so cell boxes never overlap.
+func buildSectionGrid(rows []TableRow, colWidths []float64, carry []carriedCell) *sectionGrid {
+	g := &sectionGrid{
+		rows:    rows,
+		heights: make([]float64, len(rows)),
+		covered: make([][]bool, len(rows)),
+	}
+	p := gridPlacer{g: g, colWidths: colWidths, occupiedUntil: make([]int, len(colWidths))}
+
+	if len(rows) > 0 {
+		for i := range carry {
+			p.placeCarried(&carry[i])
+		}
+	}
+	for r := range rows {
+		p.markCovered(r)
+		p.placeRow(r)
+		if r == 0 && len(carry) > 0 {
+			// Only first-row cells exist so far: order them left to right
+			// together with the carried cells.
+			sort.SliceStable(g.cells, func(a, b int) bool { return g.cells[a].col < g.cells[b].col })
+		}
+	}
+
+	g.computeHeights()
+	return g
+}
+
+// gridPlacer assigns cells to grid positions for buildSectionGrid.
+type gridPlacer struct {
+	g         *sectionGrid
+	colWidths []float64
+	// occupiedUntil[c] is the first row at which column c is free again.
+	occupiedUntil []int
+}
+
+// place adds a cell at (row, col) and occupies its columns for its rows.
+func (p *gridPlacer) place(gc *gridCell) {
+	gc.width = sumColWidths(p.colWidths, gc.col, gc.col+gc.colSpan)
+	p.g.cells = append(p.g.cells, *gc)
+	for c := gc.col; c < gc.col+gc.colSpan; c++ {
+		p.occupiedUntil[c] = gc.row + gc.rowSpan
+	}
+}
+
+// placeCarried places a carried cell at its own columns of the first row.
+func (p *gridPlacer) placeCarried(cc *carriedCell) {
+	nCols := len(p.colWidths)
+	if cc.col >= nCols || p.occupiedUntil[cc.col] > 0 {
+		return // cannot happen for a carry built from a valid grid
+	}
+	p.place(&gridCell{
+		cell:      cc.cell,
+		row:       0,
+		col:       cc.col,
+		colSpan:   min(max(cc.colSpan, 1), nCols-cc.col),
+		rowSpan:   min(cc.cell.effectiveRowSpan(), p.g.numRows()),
+		carried:   true,
+		src:       &cc.src,
+		remainder: cc.remainder,
+	})
+}
+
+// markCovered records the columns of row r occupied by earlier cells.
+func (p *gridPlacer) markCovered(r int) {
+	for c, until := range p.occupiedUntil {
+		if until > r {
+			if p.g.covered[r] == nil {
+				p.g.covered[r] = make([]bool, len(p.occupiedUntil))
+			}
+			p.g.covered[r][c] = true
+		}
+	}
+}
+
+// placeRow places the cells of row r into its free columns, left to right.
+// Cells beyond the last free column are dropped.
+func (p *gridPlacer) placeRow(r int) {
+	nCols := len(p.colWidths)
+	cells := p.g.rows[r].Cells
 	col := 0
-
-	for col < nCols && cellIdx < len(row.Cells) {
-		col = skipOccupiedCols(colOccupied, col, nCols)
-		if col >= nCols || cellIdx >= len(row.Cells) {
-			break
+	for ci := range cells {
+		for col < nCols && p.occupiedUntil[col] > r {
+			col++
 		}
-
-		cell := row.Cells[cellIdx]
-		colspan := cell.effectiveColSpan()
-		if col+colspan > nCols {
-			colspan = nCols - col
+		if col >= nCols {
+			return
 		}
-		rowspan := cell.effectiveRowSpan()
-
-		cellWidth := sumColWidths(colWidths, col, col+colspan)
-		mr.cellRecs = append(mr.cellRecs, cellRecord{
-			cell:      cell,
-			colIndex:  col,
-			cellWidth: cellWidth,
-			rowSpan:   rowspan,
+		cell := &cells[ci]
+		colSpan := min(cell.effectiveColSpan(), nCols-col)
+		for k := 1; k < colSpan; k++ {
+			if p.occupiedUntil[col+k] > r {
+				colSpan = k
+				break
+			}
+		}
+		p.place(&gridCell{
+			cell:    *cell,
+			row:     r,
+			col:     col,
+			colSpan: colSpan,
+			rowSpan: min(cell.effectiveRowSpan(), p.g.numRows()-r),
+			src:     cell,
 		})
-
-		markRowspanOccupancy(colOccupied, col, col+colspan, rowspan)
-
-		col += colspan
-		cellIdx++
+		col += colSpan
 	}
-
-	// Drain remaining occupied columns for this row.
-	for ; col < nCols; col++ {
-		if colOccupied[col] > 0 {
-			colOccupied[col]--
-		}
-	}
-
-	return mr
 }
 
-// skipOccupiedCols advances col past any columns still occupied by a rowspan
-// from a prior row, decrementing their occupancy counters as it goes.
-func skipOccupiedCols(colOccupied []int, col, nCols int) int {
-	for col < nCols && colOccupied[col] > 0 {
-		colOccupied[col]--
-		col++
+// computeHeights sets the row heights in two passes (ADR-007 §2):
+//
+//  1. every row is as tall as its tallest single-row cell;
+//  2. each row-spanning cell, shortest span first, grows the rows it covers
+//     until their sum fits the cell (see growRows).
+//
+// Settling shorter spans first means a longer span only adds what is still
+// missing after the spans nested inside it, instead of growing rows that a
+// nested span grows again (rows 10/10/10, span 3 needing 90, span 2 needing
+// 80: 90 in total this way, 110 the other way). CSS leaves the order
+// unspecified (csswg-drafts#4418).
+func (g *sectionGrid) computeHeights() {
+	need := make([]float64, len(g.cells))
+	var spanning []int
+	for i := range g.cells {
+		gc := &g.cells[i]
+		need[i] = measureCellHeight(&gc.cell, gc.width)
+		if gc.rowSpan == 1 {
+			if need[i] > g.heights[gc.row] {
+				g.heights[gc.row] = need[i]
+			}
+			continue
+		}
+		spanning = append(spanning, i)
 	}
-	return col
+
+	// cells are in origin-row order, so the stable sort keeps spans of equal
+	// length in top-to-bottom order.
+	sort.SliceStable(spanning, func(a, b int) bool {
+		return g.cells[spanning[a]].rowSpan < g.cells[spanning[b]].rowSpan
+	})
+	for _, i := range spanning {
+		gc := &g.cells[i]
+		spanned := g.heights[gc.row : gc.row+gc.rowSpan]
+		growRows(spanned, need[i]-sumFloats(spanned))
+	}
+}
+
+// growRows adds deficit to rows in proportion to their current heights, so
+// empty rows do not grow; when every row is empty the last one takes it all.
+// This is the rule proposed for CSS Tables 3 (csswg-drafts#4418) and encoded
+// in the WPT test css-tables/tentative/rowspan-height-redistribution.html.
+// The last row receives the rounding remainder of the shares; the rows then
+// sum to the previous total plus deficit up to floating-point rounding, which
+// content layout absorbs with its fit tolerance.
+func growRows(rows []float64, deficit float64) {
+	if deficit <= 0 || len(rows) == 0 {
+		return
+	}
+	last := len(rows) - 1
+	total := sumFloats(rows)
+	if total <= 0 {
+		rows[last] += deficit
+		return
+	}
+	given := 0.0
+	for i := 0; i < last; i++ {
+		share := deficit * rows[i] / total
+		rows[i] += share
+		given += share
+	}
+	rows[last] += deficit - given
+}
+
+// rowsFitting returns how many leading rows fit into the height avail.
+func (g *sectionGrid) rowsFitting(avail float64) int {
+	used := 0.0
+	for i, h := range g.heights {
+		if !Fits(used+h, avail) {
+			return i
+		}
+		used += h
+	}
+	return len(g.heights)
+}
+
+// lastBreakAtOrBefore returns the largest k <= n at which a page break
+// (before row k) does not cut a row span, or 0 if there is none. The end of
+// the section is always a break opportunity.
+func (g *sectionGrid) lastBreakAtOrBefore(n int) int {
+	crossed := g.crossedBoundaries()
+	for k := n; k > 0; k-- {
+		if k == len(g.heights) || !crossed[k] {
+			return k
+		}
+	}
+	return 0
+}
+
+// crossedBoundaries reports for each boundary k (between rows k-1 and k)
+// whether a row-spanning cell that keeps its rows together crosses it.
+func (g *sectionGrid) crossedBoundaries() []bool {
+	crossed := make([]bool, len(g.heights)+1)
+	for i := range g.cells {
+		gc := &g.cells[i]
+		if gc.cell.AllowBreak {
+			continue
+		}
+		for k := gc.row + 1; k < gc.row+gc.rowSpan; k++ {
+			crossed[k] = true
+		}
+	}
+	return crossed
+}
+
+// numRows returns the number of rows in the section.
+func (g *sectionGrid) numRows() int {
+	return len(g.heights)
+}
+
+// height returns the total height of rows [from, to).
+func (g *sectionGrid) height(from, to int) float64 {
+	return sumFloats(g.heights[from:to])
+}
+
+// sumFloats returns the sum of values, added in order.
+func sumFloats(values []float64) float64 {
+	total := 0.0
+	for _, v := range values {
+		total += v
+	}
+	return total
 }
 
 // sumColWidths returns the total width of columns [start, end).
@@ -533,33 +732,6 @@ func sumColWidths(colWidths []float64, start, end int) float64 {
 		total += colWidths[c]
 	}
 	return total
-}
-
-// markRowspanOccupancy records rowspan occupancy for columns [start, end)
-// when rowspan > 1 so that subsequent rows skip those columns.
-func markRowspanOccupancy(colOccupied []int, start, end, rowspan int) {
-	if rowspan > 1 {
-		for c := start; c < end; c++ {
-			colOccupied[c] = rowspan - 1
-		}
-	}
-}
-
-// computeRowHeight returns the maximum cell height across all cellRecords,
-// dividing rowspan cells proportionally.
-func computeRowHeight(cellRecs []cellRecord) float64 {
-	maxH := 0.0
-	for i := range cellRecs {
-		rec := &cellRecs[i]
-		h := measureCellHeight(&rec.cell, rec.cellWidth)
-		if rec.rowSpan > 1 {
-			h /= float64(rec.rowSpan)
-		}
-		if h > maxH {
-			maxH = h
-		}
-	}
-	return maxH
 }
 
 // measureCellHeight returns the total height a cell needs including padding.
@@ -583,98 +755,182 @@ func measureCellHeight(cell *TableCell, cellWidth float64) float64 {
 	// Measure by running layout on each content element with unlimited height.
 	contentH := 0.0
 	for _, elem := range cell.Content {
-		plan := elem.PlanLayout(Area{Width: innerWidth, Height: 1e9})
+		plan := elem.PlanLayout(Area{Width: innerWidth, Height: 1e9, AtTop: true})
 		contentH += plan.Consumed
 	}
 	return contentH + padV
 }
 
-// sumHeights sums the heights of measured rows.
-func sumHeights(rows []measuredRow) float64 {
-	total := 0.0
-	for i := range rows {
-		total += rows[i].height
-	}
-	return total
-}
-
 // --- Block building ---
 
-// buildAllBlocks converts measured rows into positioned Blocks for rendering.
-// It emits header, then body, then footer rows in sequence starting at Y=0.
-func (t *Table) buildAllBlocks(header, body, footer []measuredRow, colWidths []float64, tableWidth float64) []Block {
-	totalRows := len(header) + len(body) + len(footer)
-	blocks := make([]Block, 0, totalRows*4) // rows + bg + cells
-	cursorY := 0.0
-
-	for i := range header {
-		rowBlocks := buildRowBlocks(&header[i], colWidths, tableWidth, cursorY)
-		blocks = append(blocks, rowBlocks...)
-		cursorY += header[i].height
-	}
-	for i := range body {
-		rowBlocks := buildRowBlocks(&body[i], colWidths, tableWidth, cursorY)
-		blocks = append(blocks, rowBlocks...)
-		cursorY += body[i].height
-	}
-	for i := range footer {
-		rowBlocks := buildRowBlocks(&footer[i], colWidths, tableWidth, cursorY)
-		blocks = append(blocks, rowBlocks...)
-		cursorY += footer[i].height
-	}
-
-	return blocks
-}
-
-// buildRowBlocks creates Blocks for a single measured row.
-func buildRowBlocks(mr *measuredRow, colWidths []float64, tableWidth, rowY float64) []Block {
-	blocks := make([]Block, 0, 1+len(mr.cellRecs))
-
-	rowH := mr.height
-	rowStyle := mr.row.Style.effective()
-
-	// Row background block.
-	if rowStyle.Background != nil {
-		bg := *rowStyle.Background
-		capW := tableWidth
-		capH := rowH
-		block := Block{
-			X:      0,
-			Y:      rowY,
-			Width:  tableWidth,
-			Height: rowH,
-			Draw: func(r Renderer) {
-				r.DrawRect(0, 0, capW, capH, &bg, nil, 0)
-			},
-		}
-		blocks = append(blocks, block)
-	}
-
-	// Compute column offsets.
+// buildAllBlocks converts the sections into positioned Blocks: the whole
+// header, body rows [0, bodyEnd), then the whole footer, starting at Y=0.
+// It also returns the continuations of body cells whose row span is cut at
+// bodyEnd, for the table that continues on the next page.
+func buildAllBlocks(header, body *sectionGrid, bodyEnd int, footer *sectionGrid, colWidths []float64, tableWidth float64) ([]Block, []carriedCell) {
 	nCols := len(colWidths)
 	colOffsets := make([]float64, nCols)
 	for i := 1; i < nCols; i++ {
 		colOffsets[i] = colOffsets[i-1] + colWidths[i-1]
 	}
 
-	// Cell blocks.
-	for i := range mr.cellRecs {
-		cellBlock := buildCellBlock(&mr.cellRecs[i], colOffsets, rowH, rowY)
-		blocks = append(blocks, cellBlock)
+	totalRows := header.numRows() + bodyEnd + footer.numRows()
+	blocks := make([]Block, 0, totalRows*4) // rows + bg + cells
+	cursorY := 0.0
+	var carry []carriedCell
+	blocks, cursorY, _ = header.appendBlocks(blocks, header.numRows(), colOffsets, tableWidth, cursorY)
+	blocks, cursorY, carry = body.appendBlocks(blocks, bodyEnd, colOffsets, tableWidth, cursorY)
+	blocks, _, _ = footer.appendBlocks(blocks, footer.numRows(), colOffsets, tableWidth, cursorY)
+	return blocks, carry
+}
+
+// appendBlocks appends the blocks of rows [0, end) to blocks, starting at
+// rowY, and returns the extended slice, the Y below the last row, and the
+// continuations of cells cut at end. For each row it emits the row
+// background, then the cells that originate in the row. A spanning cell is
+// as tall as the rows it covers; one that reaches past end is emitted as a
+// fragment of the rows before end (ADR-007 §4).
+func (g *sectionGrid) appendBlocks(blocks []Block, end int, colOffsets []float64, tableWidth, rowY float64) ([]Block, float64, []carriedCell) {
+	var carry []carriedCell
+	next := 0 // index of the first cell not yet emitted
+	for r := 0; r < end; r++ {
+		rowH := g.heights[r]
+		rowStyle := g.rows[r].Style.effective()
+		if rowStyle.Background != nil {
+			blocks = g.appendRowBackground(blocks, r, *rowStyle.Background, colOffsets, tableWidth, rowY)
+		}
+
+		for ; next < len(g.cells) && g.cells[next].row == r; next++ {
+			gc := &g.cells[next]
+
+			// A row's background covers the cells that originate in it,
+			// including the rows they span (CSS 2.2 table layers). A carried
+			// cell originates on a previous page and has that row's
+			// background in its own style already.
+			var rowBg *Color
+			if gc.rowSpan > 1 && !gc.carried {
+				rowBg = rowStyle.Background
+			}
+
+			if r+gc.rowSpan <= end {
+				blocks = append(blocks, buildCellBlock(gc, colOffsets, g.height(r, r+gc.rowSpan), rowY, rowBg))
+				continue
+			}
+			block, rest := layoutCell(gc, colOffsets, g.height(r, end), rowY, rowBg, true)
+			blocks = append(blocks, block)
+			carry = append(carry, continuation(gc, rest, end, rowBg))
+		}
+
+		rowY += rowH
+	}
+	return blocks, rowY, carry
+}
+
+// continuation returns the cell that continues gc after row end, on the next
+// page: same columns, style and the rows it still spans. It holds the content
+// that did not fit, continued from the top (possibly none, so the column
+// stays framed). If gc showed the cell's entire content and the cell repeats
+// on breaks, it holds the entire content again with the cell's alignment.
+// It keeps the background of its originating row.
+func continuation(gc *gridCell, rest []Element, end int, rowBg *Color) carriedCell {
+	src := gc.source()
+	cell := gc.cell
+	cell.RowSpan = gc.row + gc.rowSpan - end
+	cell.ColSpan = gc.colSpan
+	if cell.Style.Background == nil {
+		cell.Style.Background = rowBg
 	}
 
+	repeat := src.RepeatOnBreak && len(rest) == 0 && !gc.remainder && len(src.Content) > 0
+	if repeat {
+		cell.Content = src.Content
+		cell.Style.VerticalAlign = src.Style.VerticalAlign
+	} else {
+		cell.Content = rest
+		cell.Style.VerticalAlign = VAlignTop
+	}
+	return carriedCell{
+		cell:      cell,
+		col:       gc.col,
+		colSpan:   gc.colSpan,
+		src:       *src,
+		remainder: !repeat && (len(rest) > 0 || gc.remainder),
+	}
+}
+
+// source returns the cell as the caller defined it.
+func (gc *gridCell) source() *TableCell {
+	if gc.src != nil {
+		return gc.src
+	}
+	return &gc.cell
+}
+
+// appendRowBackground appends the background of row r. The background skips
+// columns covered by cells from earlier rows, so it never paints over them;
+// a row without covered columns gets a single full-width rectangle.
+func (g *sectionGrid) appendRowBackground(blocks []Block, r int, bg Color, colOffsets []float64, tableWidth, rowY float64) []Block {
+	rowH := g.heights[r]
+	covered := g.covered[r]
+	if covered == nil {
+		return append(blocks, rectBlock(0, rowY, tableWidth, rowH, bg))
+	}
+
+	nCols := len(colOffsets)
+	for c := 0; c < nCols; {
+		if covered[c] {
+			c++
+			continue
+		}
+		start := c
+		for c < nCols && !covered[c] {
+			c++
+		}
+		x := colOffsets[start]
+		right := tableWidth
+		if c < nCols {
+			right = colOffsets[c]
+		}
+		blocks = append(blocks, rectBlock(x, rowY, right-x, rowH, bg))
+	}
 	return blocks
 }
 
-// buildCellBlock creates the Block for a single cell, including background,
-// border, and content layout.
-func buildCellBlock(rec *cellRecord, colOffsets []float64, rowH, rowY float64) Block {
-	s := rec.cell.Style.effective()
+// rectBlock returns a block that fills its own area with color.
+func rectBlock(x, y, w, h float64, color Color) Block {
+	return Block{
+		X:      x,
+		Y:      y,
+		Width:  w,
+		Height: h,
+		Draw: func(r Renderer) {
+			r.DrawRect(0, 0, w, h, &color, nil, 0)
+		},
+	}
+}
+
+// buildCellBlock creates the Block for a single cell of height cellH,
+// including background, border, and content layout. rowBg, when non-nil, is
+// the background of the cell's originating row; it fills the cell when the
+// cell has no background of its own.
+func buildCellBlock(gc *gridCell, colOffsets []float64, cellH, rowY float64, rowBg *Color) Block {
+	block, _ := layoutCell(gc, colOffsets, cellH, rowY, rowBg, false)
+	return block
+}
+
+// layoutCell lays out a cell box of height cellH. A whole cell lays out each
+// content element in the full inner area, as it always has. A fragment (the
+// part of a row-spanning cell before a page break) stacks its elements in
+// the height that remains and returns the content that did not fit: the
+// overflow of the element that was split plus every element after it.
+// Vertical alignment applies only when the box holds the cell's entire
+// content; a fragment whose content continues is top-aligned (ADR-007 §4).
+func layoutCell(gc *gridCell, colOffsets []float64, cellH, rowY float64, rowBg *Color, fragment bool) (Block, []Element) {
+	s := gc.cell.Style.effective()
 	fontSize := s.FontSize
 
-	cellX := colOffsets[rec.colIndex]
-	cellW := rec.cellWidth
-	cellH := rowH
+	cellX := colOffsets[gc.col]
+	cellW := gc.width
 
 	pad := s.Padding.Resolve(cellW, cellH, fontSize)
 	innerW := cellW - pad.Left - pad.Right
@@ -688,19 +944,37 @@ func buildCellBlock(rec *cellRecord, colOffsets []float64, rowH, rowY float64) B
 
 	// Layout cell content to get actual content height (for vertical alignment).
 	var contentBlocks []Block
+	var rest []Element
 	innerCursorY := 0.0
-	for _, elem := range rec.cell.Content {
-		plan := elem.PlanLayout(Area{Width: innerW, Height: innerH})
+	for i, elem := range gc.cell.Content {
+		avail := innerH
+		if fragment {
+			avail = innerH - innerCursorY
+		}
+		plan := elem.PlanLayout(Area{Width: innerW, Height: avail, AtTop: true})
+		if fragment && plan.Status == Nothing {
+			rest = append(rest, gc.cell.Content[i:]...)
+			break
+		}
 		placed := cloneBlocks(plan.Blocks)
 		offsetBlocks(placed, 0, innerCursorY)
 		contentBlocks = append(contentBlocks, placed...)
 		innerCursorY += plan.Consumed
+		if fragment && plan.Status == Partial && plan.Overflow != nil {
+			rest = append(rest, plan.Overflow)
+			rest = append(rest, gc.cell.Content[i+1:]...)
+			break
+		}
 	}
 	contentH := innerCursorY
 
 	// Vertical alignment offset.
 	var vOffset float64
-	switch s.VerticalAlign {
+	align := s.VerticalAlign
+	if len(rest) > 0 {
+		align = VAlignTop
+	}
+	switch align {
 	case VAlignMiddle:
 		vOffset = (innerH - contentH) / 2
 	case VAlignBottom:
@@ -720,6 +994,9 @@ func buildCellBlock(rec *cellRecord, colOffsets []float64, rowH, rowY float64) B
 	capW := cellW
 	capH := cellH
 	capBg := s.Background
+	if capBg == nil {
+		capBg = rowBg
+	}
 	capBorder := s.Border
 
 	outerBlock := Block{
@@ -749,14 +1026,42 @@ func buildCellBlock(rec *cellRecord, colOffsets []float64, rowH, rowY float64) B
 		},
 	}
 
-	return outerBlock
+	return outerBlock, rest
 }
 
-// --- Overflow ---
+// --- Continuation ---
 
-// overflowTable returns a new Table carrying the remaining body rows starting
-// at bodyStart, with the same Header, Footer, Columns, Style and Fonts.
-func (t *Table) overflowTable(bodyStart int) *Table {
+// columnWidths returns the column grid for an area of the given width. A
+// continuation reuses the grid of the table it continues, so columns stay
+// identical across pages; it only re-resolves (keeping the column count) if
+// the area width changed.
+func (t *Table) columnWidths(width float64) []float64 {
+	if t.cont != nil {
+		if t.cont.width == width {
+			return t.cont.colWidths
+		}
+		return t.resolveColumnWidths(len(t.cont.colWidths), width)
+	}
+	numCols := t.numCols()
+	if numCols == 0 {
+		return nil
+	}
+	return t.resolveColumnWidths(numCols, width)
+}
+
+// carry returns the row-spanning cells continued from the previous page.
+func (t *Table) carry() []carriedCell {
+	if t.cont == nil {
+		return nil
+	}
+	return t.cont.carry
+}
+
+// overflowTable returns the Table that continues this one on the next page:
+// the body rows from bodyStart, the same Header, Footer, Columns, Style and
+// Fonts, the column grid, and the carried row-spanning cells. It returns nil
+// when no body rows remain.
+func (t *Table) overflowTable(bodyStart int, carry []carriedCell, colWidths []float64, width float64) Element {
 	if bodyStart >= len(t.Body) {
 		return nil
 	}
@@ -767,5 +1072,10 @@ func (t *Table) overflowTable(bodyStart int) *Table {
 		Footer:  t.Footer,
 		Style:   t.Style,
 		Fonts:   t.Fonts,
+		cont: &tableContinuation{
+			width:     width,
+			colWidths: colWidths,
+			carry:     carry,
+		},
 	}
 }

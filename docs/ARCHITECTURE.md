@@ -24,6 +24,7 @@ github.com/coregx/gxpdf
     ├── encoding/         # Stream codecs (Flate, DCT, ASCII85, LZW)
     ├── extractor/        # Text, image, graphics extraction
     ├── fonts/            # Font handling (Standard 14 + TTF/OTF)
+    ├── linebreak/        # Line break opportunities inside words (CJK, kinsoku)
     ├── models/           # Data models
     │   ├── content/      # Content stream models
     │   ├── table/        # Table/Cell rich models
@@ -108,10 +109,14 @@ The `layout` package is a zero-dependency layout engine. It takes a tree of `Ele
 
 **Pagination algorithm**:
 1. For each `PageDef`, render header and footer into fixed zones.
-2. Feed content elements to `PlanLayout` with the available body area.
-3. When an element returns `Nothing` (does not fit), flush the current page and continue on a new one.
+2. Feed content elements to `PlanLayout` with the available body area. `Area.AtTop` is true while nothing has been placed on the page yet.
+3. When an element returns `Nothing` (does not fit), flush the current page and continue on a new one. An element at the top of a page (`AtTop`) must place what it can instead, since a fresh page offers no more room; only an element that ignores `AtTop` is forced there with unlimited height.
 4. `KeepTogether` boxes are pushed whole to the next page if they do not fit.
 5. After all pages are resolved, a second pass replaces `PageNum`/`TotalPages` placeholders with actual values.
+
+Every "does it fit" decision uses `layout.Fits`, which allows `FitTolerance` (0.01pt): heights pass through float64 chains (content + padding, grown rows, row sums), and content measured to fit must not be dropped for a rounding difference.
+
+**Tables** resolve each section (header, body, footer) into a grid before measuring. A row-spanning cell covers the summed height of its rows; rows it needs more of grow in proportion to their height. Rows linked by spans stay on one page: a group that does not fit in the rest of the page moves whole, a group taller than a page is broken, and the spanning cells continue in their columns on the next page (`TableCell.AllowBreak` permits breaks inside a span, `TableCell.RepeatOnBreak` repeats a label). A continuation keeps the column grid of the whole table. At the top of a page a table always places at least one body row, so pagination always ends.
 
 ### Layer 1: creator/ — PDF Primitives
 
@@ -212,6 +217,9 @@ Comprehensive font support:
 - Times family (Roman, Bold, Italic, BoldItalic)
 - Courier family (Regular, Bold, Oblique, BoldOblique)
 - Symbol, ZapfDingbats
+- Text is written in WinAnsiEncoding (Symbol and ZapfDingbats: their built-in
+  encodings, text given as character codes) and measured by the same mapping;
+  characters outside the encoding are drawn and measured as `?`
 
 **TrueType/OpenType Fonts** (embedded):
 - TTF/OTF file parsing
@@ -415,6 +423,33 @@ if err != nil {
 
 The builder accumulates errors and surfaces them all at once from `Build()`, so callers do not need to check errors at every content-adding step.
 
+### 6. Untrusted Input Is Bounded
+
+Every PDF is treated as untrusted. Object graphs may contain cycles (some are
+normal — a form field's `/Kids` and its kids' `/Parent`), and any count or size
+in the file may be wrong or hostile. Rules for code that reads documents:
+
+- **Never mutate shared objects.** `GetObject` returns cached objects;
+  `ResolveReferences` returns a resolved copy and leaves the cache untouched.
+- **Every graph walk is cycle-safe and bounded** — visited sets (by object
+  number and by dictionary pointer) plus an explicit depth limit; prefer
+  iterative walks over recursion.
+- **Derive counts from structure, not declarations** — e.g. the page count is
+  the number of reachable pages, not the page tree's `/Count`.
+- **Bound total work, not only depth** — acyclic graphs can still expand
+  exponentially.
+- **Skip and log malformed nodes; fail explicitly on exhausted budgets** with
+  an error wrapping `ErrResourceLimitExceeded`, never by silently truncating.
+
+| Walk | Guard | Limit |
+|------|-------|-------|
+| Page tree (`internal/parser/page_tree.go`) | visited set, iterative | depth 256 |
+| AcroForm fields (`internal/application/forms/field_tree.go`) | visited set | depth 64 |
+| Form XObjects (text extraction) | active-call set, parsed-content cache | depth 8, 100,000 invocations per page |
+
+Hostile-document regressions live in `hostile_documents_test.go`; test PDFs
+with arbitrary object graphs are built with `internal/testutil.BuildPDF`.
+
 ## Testing Strategy
 
 ### Test Types
@@ -452,7 +487,7 @@ go test -bench=. -benchmem ./...
 - `github.com/stretchr/testify` - Assertions
 
 **Build**:
-- Go 1.25+
+- Go 1.26+
 - golangci-lint
 
 ## Performance Considerations

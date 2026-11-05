@@ -3,7 +3,7 @@
 ![GxPDF Cover](assets/gh_cover.png)
 
 [![GitHub Release](https://img.shields.io/github/v/release/coregx/gxpdf)](https://github.com/coregx/gxpdf/releases/latest)
-[![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/coregx/gxpdf/actions/workflows/test.yml/badge.svg)](https://github.com/coregx/gxpdf/actions/workflows/test.yml)
 [![codecov](https://codecov.io/gh/coregx/gxpdf/branch/main/graph/badge.svg)](https://codecov.io/gh/coregx/gxpdf)
@@ -11,7 +11,7 @@
 [![Go Report Card](https://goreportcard.com/badge/github.com/coregx/gxpdf)](https://goreportcard.com/report/github.com/coregx/gxpdf)
 [![GitHub Stars](https://img.shields.io/github/stars/coregx/gxpdf)](https://github.com/coregx/gxpdf/stargazers)
 
-**GxPDF** is a modern, high-performance PDF library for Go, built with clean architecture and Go 1.25+ best practices.
+**GxPDF** is a modern, high-performance PDF library for Go, built with clean architecture and Go 1.26+ best practices.
 
 **[View Example PDF](assets/gxpdf_enterprise_brochure.pdf)** - See what GxPDF can create!
 
@@ -102,9 +102,9 @@ fmt.Println(infos[0].SignedBy, infos[0].Valid) // "CN=Test" true
 - **Graphics** - Lines, rectangles, circles, polygons, ellipses, arcs (wedge/chord), cubic and quadratic Bezier curves
 - **Gradients** - Linear and radial gradient fills with full PDF Shading (multi-stop support)
 - **Color Spaces** - RGB and CMYK support
-- **Tables** - Complex tables with merged cells, borders, backgrounds
-- **Images** - JPEG and PNG with transparency support
-- **Fonts** - Standard 14 PDF fonts + TTF/OTF embedding with full Unicode support (Cyrillic, CJK, symbols)
+- **Tables** - Complex tables with merged cells, borders, backgrounds; row spans that keep their rows on one page or continue across page breaks (`CellAllowBreak`, `CellRepeatOnBreak`)
+- **Images** - JPEG and PNG with transparency support, in the creator and the builder (`Container.Image`, sized by its aspect ratio); an image placed many times is stored once
+- **Fonts** - Standard 14 PDF fonts (WinAnsiEncoding: Latin-1, €, dashes, curly quotes) + TTF/OTF embedding with full Unicode support (Cyrillic, CJK, symbols)
 - **Document Structure** - Chapters, auto-generated Table of Contents
 - **Unicode Metadata** - Full Unicode support in PDF Info dictionary, annotations, form fields, and signatures (Cyrillic, CJK, Arabic, emoji)
 - **Annotations** - Sticky notes, highlights, underlines, stamps
@@ -132,7 +132,7 @@ fmt.Println(infos[0].SignedBy, infos[0].Valid) // "CN=Test" true
 go get github.com/coregx/gxpdf
 ```
 
-**Requirements**: Go 1.25 or later
+**Requirements**: Go 1.26 or later
 
 ## Quick Start
 
@@ -547,4 +547,4 @@ GxPDF is released under the **MIT License**. See [LICENSE](LICENSE) for details.
 
 ---
 
-**Built with Go 1.25+ and Domain-Driven Design**
+**Built with Go 1.26+ and Domain-Driven Design**

@@ -1,7 +1,7 @@
 package builder
 
 import (
-	"os"
+	"fmt"
 
 	"github.com/coregx/gxpdf/creator"
 	"github.com/coregx/gxpdf/layout"
@@ -17,6 +17,10 @@ type config struct {
 	fonts        map[string]*creator.CustomFont
 	defaultStyle layout.Style
 	meta         metadata
+	// fontFallback is the family used for unknown families (WithFontFallback).
+	fontFallback string
+	// errs collects option errors (e.g. fonts that fail to load) for Build.
+	errs []error
 }
 
 // metadata holds PDF document metadata.
@@ -72,6 +76,8 @@ func WithMargins(top, right, bottom, left Value) Option {
 
 // WithFont registers a TrueType font from raw bytes under the given family name.
 // Once registered, the family name can be used with FontFamily() text option.
+// If data is empty or not a valid font, Build() returns an error naming the
+// family; the data must not be modified after the call.
 //
 // Example:
 //
@@ -80,22 +86,12 @@ func WithMargins(top, right, bottom, left Value) Option {
 func WithFont(family string, data []byte) Option {
 	return func(c *config) {
 		if len(data) == 0 {
+			c.errs = append(c.errs, fmt.Errorf("font %q: empty font data", family))
 			return
 		}
-		// Write to a temporary file because creator.LoadFont expects a path.
-		f, err := os.CreateTemp("", "gxpdf-font-*.ttf")
+		font, err := creator.LoadFontFromBytes(data)
 		if err != nil {
-			return
-		}
-		defer func() { _ = os.Remove(f.Name()) }()
-		if _, err := f.Write(data); err != nil {
-			_ = f.Close()
-			return
-		}
-		_ = f.Close()
-
-		font, err := creator.LoadFont(f.Name())
-		if err != nil {
+			c.errs = append(c.errs, fmt.Errorf("font %q: %w", family, err))
 			return
 		}
 		c.fonts[family] = font
@@ -103,6 +99,8 @@ func WithFont(family string, data []byte) Option {
 }
 
 // WithFontFile registers a TrueType font from a file path under the given family name.
+// If the file cannot be read or is not a valid font, Build() returns an error
+// naming the family.
 //
 // Example:
 //
@@ -111,7 +109,8 @@ func WithFontFile(family string, path string) Option {
 	return func(c *config) {
 		font, err := creator.LoadFont(path)
 		if err != nil {
-			// Errors are deferred — the builder will surface this on Build().
+			// Reported by Build().
+			c.errs = append(c.errs, fmt.Errorf("font %q: %w", family, err))
 			return
 		}
 		c.fonts[family] = font
@@ -126,10 +125,26 @@ func WithDefaultFontSize(size float64) Option {
 }
 
 // WithDefaultFontFamily sets the default font family for all text elements.
-// The family must have been registered via WithFont or WithFontFile.
+// The family must be registered via WithFont or WithFontFile, or be a
+// Standard 14 family (see FontFamily); otherwise Build returns an error.
 func WithDefaultFontFamily(family string) Option {
 	return func(c *config) {
 		c.defaultStyle.Font.Family = family
+	}
+}
+
+// WithFontFallback sets the family used for text whose family is neither
+// registered nor a Standard 14 family. Without it, Build returns an error
+// naming each such family, so that a typo or a font that was never registered
+// does not silently produce a PDF in another typeface. The fallback must
+// itself be registered or a Standard 14 family.
+//
+// Example:
+//
+//	builder.NewBuilder(builder.WithFontFallback("Helvetica"))
+func WithFontFallback(family string) Option {
+	return func(c *config) {
+		c.fontFallback = family
 	}
 }
 
